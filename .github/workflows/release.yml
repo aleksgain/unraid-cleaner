@@ -1,0 +1,84 @@
+name: release
+
+# Every push and PR checks the scripts. Each merge to main then tags the next
+# version and publishes a GitHub Release with the scripts and SHA256SUMS:
+# a patch bump by default, minor for a "feat:" commit, major for
+# "BREAKING CHANGE". Docs-only changes do not release. Pushing a vX.Y.Z tag
+# by hand still works.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'LICENSE']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: for f in *.sh; do bash -n "$f"; done
+
+      # Errors only: style warnings should not block a release.
+      - name: ShellCheck
+        run: shellcheck --severity=error *.sh
+
+  tag:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      new_tag: ${{ steps.version.outputs.new_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate and push tag
+        id: version
+        uses: mathieudutour/github-tag-action@v7
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          release_branches: main
+          tag_prefix: v
+          default_bump: patch
+
+  # A tag pushed with GITHUB_TOKEN starts no new run, so the release is
+  # published here, from the tag job's output or from a hand-pushed tag.
+  release:
+    needs: [check, tag]
+    if: >-
+      !failure() && !cancelled() &&
+      (needs.tag.outputs.new_tag != '' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.new_tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do."
+            exit 0
+          fi
+          chmod +x *.sh
+          sha256sum *.sh > SHA256SUMS
+          gh release create "$TAG" *.sh SHA256SUMS \
+            --title "$TAG" --verify-tag --generate-notes
